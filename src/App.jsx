@@ -1,18 +1,28 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState } from 'react';
+import { createWorker } from 'tesseract.js';
 
 export default function App() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [croppedImage, setCroppedImage] = useState(null);
+  
+  // 狀態控制：辨識中、辨識結果
   const [loading, setLoading] = useState(false);
+  const [loadingStatus, setLoadingStatus] = useState('');
+  const [cardResult, setCardResult] = useState(null);
 
-  // 1. 啟動相機 (後置鏡頭)
+  // 1. 開啟鏡頭
   const startCamera = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert("你的瀏覽器不支援相機，請確保使用 HTTPS 網址！");
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: { exact: "environment" }, // 強制選用後置鏡頭
+          facingMode: { ideal: "environment" },
           width: { ideal: 1920 },
           height: { ideal: 1080 }
         }
@@ -22,7 +32,6 @@ export default function App() {
         setIsCameraActive(true);
       }
     } catch (err) {
-      // 降級方案：如果裝置不支援指定 environment，嘗試一般開鏡頭
       try {
         const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true });
         if (videoRef.current) {
@@ -30,44 +39,84 @@ export default function App() {
           setIsCameraActive(true);
         }
       } catch (fallbackErr) {
-        alert("無法開啟相機，請確保已授權鏡頭權限。");
+        alert("無法取得相機權限，請檢查網址旁的鎖頭權限設定。");
       }
     }
   };
 
-  // 2. 拍攝並自動「精確裁切」框框內的卡牌區域
+  // 2. 拍攝並自動裁切框框區域
   const captureCard = () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
 
-    setLoading(true);
-
     const ctx = canvas.getContext('2d');
     const videoWidth = video.videoWidth;
     const videoHeight = video.videoHeight;
 
-    // 計算對準框在真實 Video Stream 中的相對座標 (63:88 比例)
-    const frameWidth = videoWidth * 0.75; // 佔畫面 75% 寬度
-    const frameHeight = frameWidth * (88 / 63); // 依卡牌比例算出高度
+    const frameWidth = videoWidth * 0.75;
+    const frameHeight = frameWidth * (88 / 63);
     const startX = (videoWidth - frameWidth) / 2;
     const startY = (videoHeight - frameHeight) / 2;
 
-    // 設定 Canvas 尺寸為裁切後的尺寸
     canvas.width = frameWidth;
     canvas.height = frameHeight;
 
-    // 將 Video 框框內的區域 Draw 到 Canvas 上
     ctx.drawImage(
       video,
-      startX, startY, frameWidth, frameHeight, // 來源位置與大小
-      0, 0, frameWidth, frameHeight             // 目標 Canvas 位置與大小
+      startX, startY, frameWidth, frameHeight,
+      0, 0, frameWidth, frameHeight
     );
 
-    // 取得裁切後的圖片 Base64 (可用於 API 送出)
     const base64Image = canvas.toDataURL('image/jpeg', 0.9);
     setCroppedImage(base64Image);
-    setLoading(false);
+  };
+
+  // 3. 核心：執行 OCR 辨識並 Call Pokémon TCG API
+  const identifyCard = async () => {
+    if (!croppedImage) return;
+
+    setLoading(true);
+    setLoadingStatus('正在讀取卡牌文字 (OCR)...');
+
+    try {
+      // 3.1 啟動前端 OCR
+      const worker = await createWorker('eng');
+      const { data: { text } } = await worker.recognize(croppedImage);
+      await worker.terminate();
+
+      console.log('OCR 讀取到的原始文字:', text);
+      setLoadingStatus('正在查詢 Pokémon API...');
+
+      // 3.2 用 Regex 正則表達式抓取卡號 (例如 008/182, 151/197 等格式)
+      const numberMatch = text.match(/(\d{3}\/\d{3}|\d{3}\/\d{2})/);
+      
+      let query = '';
+      if (numberMatch) {
+        const cardNumber = numberMatch[0].split('/')[0];
+        query = `number:${cardNumber}`;
+      } else {
+        // 若找不到卡號，挑選長度大於 3 的單詞作為卡名搜尋備案
+        const words = text.split(/\s+/).filter(w => w.length > 3 && /^[a-zA-Z]+$/.test(w));
+        query = words.length > 0 ? `name:"${words[0]}"` : 'name:"Charizard"';
+      }
+
+      // 3.3 呼叫開放的 Pokémon TCG API
+      const res = await fetch(`https://api.pokemontcg.io/v2/cards?q=${query}&pageSize=1`);
+      const apiData = await res.json();
+
+      if (apiData.data && apiData.data.length > 0) {
+        setCardResult(apiData.data[0]);
+      } else {
+        alert('未能精確匹配卡牌，請嘗試將角度放正重拍！');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('辨識失敗，請稍後重試。');
+    } finally {
+      setLoading(false);
+      setLoadingStatus('');
+    }
   };
 
   return (
@@ -75,7 +124,7 @@ export default function App() {
       
       {/* 頂部標題列 */}
       <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/80 to-transparent p-4 text-center">
-        <h1 className="text-lg font-bold tracking-wide">TCG 卡牌掃描器</h1>
+        <h1 className="text-lg font-bold tracking-wide">TCG 卡牌 AI 掃描器</h1>
         <p className="text-xs text-gray-300">將卡牌對準中央框線以進行對焦</p>
       </div>
 
@@ -88,12 +137,10 @@ export default function App() {
           className="absolute inset-0 w-full h-full object-cover"
         />
 
-        {/* --- 半透明黑底 + 中央挖空對準框 --- */}
+        {/* 對準框 */}
         {isCameraActive && (
           <div className="absolute inset-0 z-10 pointer-events-none flex items-center justify-center">
-            {/* 63:88 標準卡牌比例框 */}
             <div className="relative w-[75%] max-w-[320px] aspect-[63/88] rounded-2xl border-2 border-yellow-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.5)] flex flex-col justify-between p-3">
-              {/* 四個角落的 L 型視覺標籤 */}
               <div className="absolute -top-1 -left-1 w-5 h-5 border-t-4 border-l-4 border-yellow-400 rounded-tl-lg" />
               <div className="absolute -top-1 -right-1 w-5 h-5 border-t-4 border-r-4 border-yellow-400 rounded-tr-lg" />
               <div className="absolute -bottom-1 -left-1 w-5 h-5 border-b-4 border-l-4 border-yellow-400 rounded-bl-lg" />
@@ -107,7 +154,6 @@ export default function App() {
         )}
       </div>
 
-      {/* 隱藏的 Canvas 用於裁切圖片 */}
       <canvas ref={canvasRef} className="hidden" />
 
       {/* 底部控制區 */}
@@ -122,7 +168,6 @@ export default function App() {
         ) : (
           <button
             onClick={captureCard}
-            disabled={loading}
             className="w-20 h-20 rounded-full border-4 border-white bg-red-600 active:bg-red-700 flex items-center justify-center shadow-2xl active:scale-90 transition"
           >
             <div className="w-16 h-16 rounded-full border-2 border-black/20" />
@@ -130,31 +175,82 @@ export default function App() {
         )}
       </div>
 
-      {/* 拍攝成果預覽 Modal */}
-      {croppedImage && (
+      {/* 1. 截圖確認 Modal */}
+      {croppedImage && !cardResult && (
         <div className="absolute inset-0 z-30 bg-black/90 flex flex-col items-center justify-center p-6">
-          <h2 className="text-md font-bold mb-3 text-green-400">已自動裁切卡牌區域：</h2>
+          <h2 className="text-md font-bold mb-3 text-yellow-400">已擷取卡牌影像</h2>
           <img
             src={croppedImage}
             alt="Cropped Card"
-            className="w-56 rounded-xl border-2 border-white/20 shadow-2xl mb-6"
+            className="w-52 rounded-xl border-2 border-white/20 shadow-2xl mb-6"
           />
-          <div className="flex gap-4">
+          
+          {loading ? (
+            <div className="flex flex-col items-center gap-2">
+              <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+              <p className="text-sm text-gray-300 animate-pulse">{loadingStatus}</p>
+            </div>
+          ) : (
+            <div className="flex gap-4">
+              <button
+                onClick={() => setCroppedImage(null)}
+                className="bg-gray-700 text-white px-5 py-2.5 rounded-lg text-sm font-medium"
+              >
+                重新拍攝
+              </button>
+              <button
+                onClick={identifyCard}
+                className="bg-green-600 text-white px-5 py-2.5 rounded-lg text-sm font-bold"
+              >
+                辨識卡牌
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 2. API 查詢結果顯示 Modal */}
+      {cardResult && (
+        <div className="absolute inset-0 z-40 bg-black/95 flex flex-col items-center justify-center p-6 overflow-y-auto">
+          <div className="w-full max-w-sm bg-gray-900 border border-gray-800 rounded-2xl p-5 flex flex-col items-center shadow-2xl">
+            <span className="text-xs text-green-400 font-semibold mb-2">✓ 成功辨識卡牌</span>
+            <img
+              src={cardResult.images.large}
+              alt={cardResult.name}
+              className="w-48 rounded-xl shadow-xl mb-4 border border-white/10"
+            />
+            <h2 className="text-xl font-bold text-white text-center">{cardResult.name}</h2>
+            <p className="text-xs text-gray-400 mt-1">
+              {cardResult.set.name} • #{cardResult.number}/{cardResult.set.total}
+            </p>
+            
+            <div className="w-full bg-gray-800/80 rounded-xl p-3 mt-4 flex justify-between items-center">
+              <span className="text-xs text-gray-300">稀有度:</span>
+              <span className="text-xs text-yellow-400 font-bold">{cardResult.rarity || 'Normal'}</span>
+            </div>
+
+            {cardResult.tcgplayer?.prices && (
+              <div className="w-full bg-green-950/40 border border-green-800/50 rounded-xl p-3 mt-2 flex justify-between items-center">
+                <span className="text-xs text-green-300">TCGPlayer 市價:</span>
+                <span className="text-lg font-extrabold text-green-400">
+                  ${Object.values(cardResult.tcgplayer.prices)[0]?.market || 'N/A'} USD
+                </span>
+              </div>
+            )}
+
             <button
-              onClick={() => setCroppedImage(null)}
-              className="bg-gray-700 text-white px-6 py-2.5 rounded-lg text-sm font-medium"
+              onClick={() => {
+                setCardResult(null);
+                setCroppedImage(null);
+              }}
+              className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded-xl mt-5 shadow-lg"
             >
-              重新拍攝
-            </button>
-            <button
-              onClick={() => alert("準備送出至 OCR / API 搜尋！")}
-              className="bg-green-600 text-white px-6 py-2.5 rounded-lg text-sm font-bold"
-            >
-              辨識卡牌
+              繼續掃描下一張
             </button>
           </div>
         </div>
       )}
+
     </div>
   );
 }
